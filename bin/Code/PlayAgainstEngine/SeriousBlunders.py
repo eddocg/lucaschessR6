@@ -394,6 +394,26 @@ def outcome(board, info):
                 move=board.san(line[0]), line=board.variation_san(line), depth=info["depth"])
 
 
+EQUAL_POSITION_CP = 50
+
+
+def format_white_eval(v, mover_is_white):
+    """Format a mover-perspective outcome using the Lucas Chess convention (positive favors White)."""
+    sign = 1 if mover_is_white else -1
+    if v["mate"] is not None:
+        mate = v["mate"] * sign
+        side = "blancas" if mate > 0 else "negras"
+        return f"M{mate:+} (mate para las {side} en {abs(mate)})"
+    cp = v["cp"] * sign
+    if abs(cp) < EQUAL_POSITION_CP:
+        label = "aproximadamente igualada"
+    elif cp > 0:
+        label = "ventaja de las blancas"
+    else:
+        label = "ventaja de las negras"
+    return f"{cp / 100:+.2f} ({label})"
+
+
 def _default_engine_path():
     os_root = Path(__file__).resolve().parents[2] / "OS"
     if sys.platform == "win32":
@@ -851,12 +871,12 @@ def run_deep_validation(
                                         decision = "tactical_blunder"
                                         audit["tactical_subreason"] = tactical_subreason
 
-                                def fmt(v):
-                                    return f'M{v["mate"]:+}' if v["mate"] is not None else f'{v["cp"]/100:+.2f}'
-
+                                mover_is_white = board.turn == chess.WHITE
                                 message = (
-                                    f'{san}. Mejor alternativa: {a["move"]}. Desde tu perspectiva: '
-                                    f'{fmt(a)} → {fmt(b)}. Pérdida: '
+                                    f'{san}. Evaluación (positiva favorece a blancas, negativa a negras). '
+                                    f'Mejor alternativa: {a["move"]}, {format_white_eval(a, mover_is_white)}. '
+                                    f'Jugada realizada: {b["move"]}, {format_white_eval(b, mover_is_white)}. '
+                                    f'Tu pérdida: '
                                     f'{str(cp_loss)+" cp" if cp_loss is not None else "mate, sin equivalencia en cp"}. '
                                     f'Continuación: {b["line"]}. '
                                 )
