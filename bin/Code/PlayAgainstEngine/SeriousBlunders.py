@@ -119,11 +119,24 @@ def incremental_tactical_loss(best, played, cp_loss, investigate):
     if cp_loss < max(investigate, 350):
         return False, None
 
-    incremental_material_gap = best["material"] - played["material"]
-    durable_material_gap = min(played["durable_loss"], incremental_material_gap)
+    best_material = best.get("settled_material", best["material"])
+    played_material = played.get("settled_material", played["material"])
+    played_durable = played.get("settled_durable_loss", played["durable_loss"])
 
-    if played.get("first_reply_fork") is not None and durable_material_gap >= 2:
-        return True, "fork_refutation"
+    incremental_material_gap = best_material - played_material
+    durable_material_gap = min(played_durable, incremental_material_gap)
+
+    if played.get("first_reply_fork") is not None:
+        if durable_material_gap >= 2:
+            return True, "fork_refutation"
+        fork_consequence = played.get("fork_consequence")
+        if (
+            fork_consequence is not None
+            and fork_consequence.get("exploited")
+            and fork_consequence.get("fork_material_loss", 0) >= 2
+            and (best_material - fork_consequence["post_fork_material"]) >= 2
+        ):
+            return True, "fork_refutation"
 
     if len(played.get("opponent_piece_captures", [])) > 0 and durable_material_gap >= 2 and cp_loss >= 400:
         return True, "delayed_material_loss"
@@ -348,9 +361,14 @@ def outcome(board, info):
     side = board.turn
     opp = not side
     score = info["score"].pov(side)
-    line = info["pv"][:12]
+    full_pv = info["pv"]
+    line = full_pv[:12]
     position = board.copy()
     balances = []
+    ext_balances = []
+    ext_captures = []
+    ext_opp_piece_captures = {}
+    ext_mover_checks = set()
     reply_capture = None
     first_reply_check = False
     first_reply_fork = None
@@ -361,7 +379,8 @@ def outcome(board, info):
         move_san = position.san(move)
         is_opp_turn = position.turn != side
         is_check = position.gives_check(move)
-        if position.is_capture(move):
+        is_cap = position.is_capture(move)
+        if is_cap:
             captured = position.piece_type_at(move.to_square) or chess.PAWN
             capture = dict(move=move_san, square=chess.square_name(move.to_square),
                            piece=chess.piece_name(captured), by_opponent=is_opp_turn)
@@ -370,10 +389,13 @@ def outcome(board, info):
                 reply_capture = capture
             if is_opp_turn and captured in MAJOR_AND_MINOR:
                 opponent_piece_captures.append(capture)
+                ext_opp_piece_captures[index] = capture
         if is_opp_turn and is_check:
             checks += 1
             if index == 1:
                 first_reply_check = True
+        elif not is_opp_turn and is_check:
+            ext_mover_checks.add(index)
         position.push(move)
         if index == 1 and is_opp_turn:
             targets = _fork_targets_after_reply(position, move, opp, side)
@@ -384,10 +406,82 @@ def outcome(board, info):
                     targets=targets,
                     is_check=is_check,
                 )
-        balances.append(material(position, side))
-    durable_loss = material(board, side) - max(balances[-3:])
+        bal = material(position, side)
+        balances.append(bal)
+        ext_balances.append(bal)
+        ext_captures.append(is_cap)
 
-    return dict(cp=score.score(), mate=score.mate(), material=material(position, side), durable_loss=durable_loss,
+    base_material = material(board, side)
+    raw_end_material = balances[-1]
+    durable_loss = base_material - max(balances[-3:])
+
+    # Follow immediate trailing captures past the 12-ply display slice so an
+    # exchange straddling ply 12 does not distort settled material accounting.
+    ext_limit = min(len(full_pv), 16)
+    while len(ext_balances) < ext_limit and position.is_capture(full_pv[len(ext_balances)]):
+        move = full_pv[len(ext_balances)]
+        position.push(move)
+        ext_balances.append(material(position, side))
+        ext_captures.append(True)
+
+    n_ext = len(ext_balances)
+    recap_pending = False
+    if ext_captures[-1]:
+        last_to = full_pv[n_ext - 1].to_square
+        recap_pending = any(position.is_capture(m) and m.to_square == last_to for m in position.legal_moves)
+
+    settled_indices = [
+        i for i in range(n_ext)
+        if not ((i + 1 < n_ext and ext_captures[i + 1]) or (i == n_ext - 1 and recap_pending))
+    ]
+    settled_balances = [ext_balances[i] for i in settled_indices]
+
+    pre_tactic_baseline = (
+        ext_balances[0] if (n_ext >= 2 and ext_captures[0] and not ext_captures[1]) else base_material
+    )
+    if settled_balances:
+        settled_material = settled_balances[-1]
+        settled_tail_max = max(settled_balances[-3:])
+    else:
+        settled_material = raw_end_material
+        settled_tail_max = max(balances[-3:])
+    settled_durable_loss = pre_tactic_baseline - settled_tail_max
+
+    fork_consequence = None
+    if first_reply_fork is not None:
+        target_squares = {
+            t.split("@", 1)[1] for t in first_reply_fork["targets"] if "@" in t
+        }
+        exploit_idx = None
+        captured_target = None
+        for idx in (3, 5):
+            cap = ext_opp_piece_captures.get(idx)
+            if cap is None:
+                continue
+            if idx == 3 or cap["square"] in target_squares or 2 in ext_mover_checks:
+                exploit_idx = idx
+                captured_target = cap
+                break
+        if exploit_idx is not None:
+            post_settled = [ext_balances[i] for i in settled_indices if i >= exploit_idx]
+            post_fork_material = max(post_settled[:3]) if post_settled else ext_balances[exploit_idx]
+            fork_consequence = dict(
+                exploited=True,
+                captured_target=captured_target,
+                post_fork_material=post_fork_material,
+                fork_material_loss=pre_tactic_baseline - post_fork_material,
+            )
+        else:
+            fork_consequence = dict(
+                exploited=False,
+                captured_target=None,
+                post_fork_material=settled_material,
+                fork_material_loss=pre_tactic_baseline - settled_material,
+            )
+
+    return dict(cp=score.score(), mate=score.mate(), material=raw_end_material, durable_loss=durable_loss,
+                settled_material=settled_material, settled_durable_loss=settled_durable_loss,
+                fork_consequence=fork_consequence,
                 checks=checks, captures=captures, reply_capture=reply_capture,
                 first_reply_check=first_reply_check, first_reply_fork=first_reply_fork,
                 opponent_piece_captures=opponent_piece_captures,
@@ -866,6 +960,17 @@ def run_deep_validation(
                                 if decision == "warning":
                                     is_inc_blunder, tactical_subreason = incremental_tactical_loss(
                                         a, b, cp_loss, request.investigate_cp
+                                    )
+                                    best_settled = a.get("settled_material", a["material"])
+                                    played_settled = b.get("settled_material", b["material"])
+                                    played_settled_durable = b.get("settled_durable_loss", b["durable_loss"])
+                                    audit["tactical_consequence"] = dict(
+                                        best_settled_material=best_settled,
+                                        played_settled_material=played_settled,
+                                        settled_durable_loss=played_settled_durable,
+                                        settled_incremental_gap=best_settled - played_settled,
+                                        settled_durable_gap=min(played_settled_durable, best_settled - played_settled),
+                                        fork_consequence=b.get("fork_consequence"),
                                     )
                                     if is_inc_blunder:
                                         decision = "tactical_blunder"

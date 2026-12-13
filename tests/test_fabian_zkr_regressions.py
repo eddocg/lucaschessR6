@@ -241,6 +241,185 @@ def test_delayed_material_loss_compensated_sac_winning_position_and_mate():
     print("[PASS] delayed material loss, compensated sacrifice, winning-position preservation, and mate semantics")
 
 
+FABIAN_ZKR_9_NXC5_PREFIX = (
+    "e4 d6 d4 Nf6 Nc3 g6 Be3 Bg7 Bb5+ c6 Be2 Qa5 f3 Nbd7 a3 c5 dxc5"
+).split()
+
+
+def _position_after(moves: list[str]) -> chess.Board:
+    board = chess.Board()
+    for san in moves:
+        board.push_san(san)
+    return board
+
+
+def test_fabian_zkr_9_nxc5_fork_consistency():
+    """Verify 9...Nxc5 (10.b4 fork) stops consistently across alternative PVs and White/Black symmetry."""
+    b9 = _position_after(FABIAN_ZKR_9_NXC5_PREFIX)
+    assert b9.turn == chess.BLACK and b9.fullmove_number == 9
+    fen9 = b9.fen()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "serious-blunders.jsonl"
+
+        # Scenario 1: PV includes later captures and a queen exchange straddling the end of the 12-ply PV
+        infos_s1 = [_make_info(b9, ["dxc5", "Qd2", "O-O", "Nh3", "Rd8", "O-O"], cp=-36)]
+        sel_s1 = _make_info(
+            b9,
+            ["Nxc5", "b4", "Qc7", "bxc5", "dxc5", "Qd2", "O-O", "Rd1", "Qa5", "Nb5", "Qxd2+", "Rxd2"],
+            cp=-558,
+        )
+        req_s1 = SeriousBlunders.ValidationRequest(
+            fen=fen9, played_uci="d7c5", player_is_white=False,
+            tutor_best_uci="d6c5", tutor_best_cp=-36, tutor_best_mate=0,
+            tutor_user_cp=-456, tutor_user_mate=0,
+            warn_cp=200, investigate_cp=300, log_path=log, session_id="fz-9", move_id=17, assigned_nag=4,
+        )
+        with patch.object(chess.engine.SimpleEngine, "popen_uci") as create:
+            create.return_value.__enter__.return_value = _mock_engine([infos_s1, sel_s1])
+            res_s1 = SeriousBlunders.run_deep_validation(req_s1)
+        assert res_s1.stop_message is not None, res_s1
+        assert res_s1.decision == "tactical_blunder"
+        assert res_s1.audit["final_decision"] == "stop"
+        assert res_s1.audit["tactical_subreason"] == "fork_refutation"
+        assert res_s1.audit["played"]["durable_loss"] < 0  # raw tail polluted by queen exchange
+        assert res_s1.audit["played"]["settled_durable_loss"] >= 2
+        assert res_s1.audit["played"]["first_reply_fork"]["move"] == "b4"
+        assert res_s1.audit["played"]["fork_consequence"]["exploited"] is True
+        assert "+0.36" in res_s1.stop_message and "+5.58" in res_s1.stop_message
+
+        # Scenario 2: PV resolves cleanly (9...Nxc5 10.b4 Qc7 11.bxc5 O-O)
+        infos_s2 = [_make_info(b9, ["dxc5", "Qd2", "O-O", "Nh3", "Rd8", "O-O"], cp=-34)]
+        sel_s2 = _make_info(b9, ["Nxc5", "b4", "Qc7", "bxc5", "O-O", "Rb1"], cp=-555)
+        req_s2 = SeriousBlunders.ValidationRequest(
+            fen=fen9, played_uci="d7c5", player_is_white=False,
+            tutor_best_uci="d6c5", tutor_best_cp=-34, tutor_best_mate=0,
+            tutor_user_cp=-454, tutor_user_mate=0,
+            warn_cp=200, investigate_cp=300, log_path=log, session_id="fz-9", move_id=18, assigned_nag=4,
+        )
+        with patch.object(chess.engine.SimpleEngine, "popen_uci") as create:
+            create.return_value.__enter__.return_value = _mock_engine([infos_s2, sel_s2])
+            res_s2 = SeriousBlunders.run_deep_validation(req_s2)
+        assert res_s2.stop_message is not None, res_s2
+        assert res_s2.decision == "tactical_blunder"
+        assert res_s2.audit["final_decision"] == "stop"
+        assert res_s2.audit["tactical_subreason"] == "fork_refutation"
+        assert res_s2.audit["played"]["first_reply_fork"]["move"] == "b4"
+        assert res_s2.audit["played"]["fork_consequence"]["exploited"] is True
+
+        # Scenario 1b: Even if a later unrelated snapshot produces -1 / -1 material gaps,
+        # an exploited fork with settled post-fork material loss >= 2 and decisive eval still stops.
+        best_s1b = {
+            "cp": -36, "mate": None, "material": 0, "settled_material": 0,
+            "durable_loss": 0, "settled_durable_loss": 0, "checks": 0,
+            "reply_capture": None, "first_reply_fork": None, "opponent_piece_captures": [],
+        }
+        played_s1b = {
+            "cp": -558, "mate": None, "material": 1, "settled_material": 1,
+            "durable_loss": -1, "settled_durable_loss": -1, "checks": 0,
+            "reply_capture": None,
+            "first_reply_fork": {"move": "b4", "square": "b4", "targets": ["queen@a5", "knight@c5"], "is_check": False},
+            "fork_consequence": {
+                "exploited": True,
+                "captured_target": {"move": "bxc5", "square": "c5", "piece": "knight", "by_opponent": True},
+                "post_fork_material": -2,
+                "fork_material_loss": 2,
+            },
+            "opponent_piece_captures": [{"move": "bxc5", "square": "c5", "piece": "knight", "by_opponent": True}],
+        }
+        ok_s1b, sub_s1b = SeriousBlunders.incremental_tactical_loss(best_s1b, played_s1b, 522, 300)
+        assert ok_s1b is True and sub_s1b == "fork_refutation"
+
+        # White symmetry for the mirrored 9.Nxc4 (9...b5 fork)
+        b9_w = b9.mirror()
+        infos_w = [_make_info(b9_w, ["dxc4", "Qd7", "O-O", "Nh6", "Rd1", "O-O"], cp=-34)]
+        sel_w = _make_info(b9_w, ["Nxc4", "b5", "Qc2", "bxc4", "O-O", "Rb8"], cp=-555)
+        req_w = SeriousBlunders.ValidationRequest(
+            fen=b9_w.fen(), played_uci="d2c4", player_is_white=True,
+            tutor_best_uci="d3c4", tutor_best_cp=-34, tutor_best_mate=0,
+            tutor_user_cp=-454, tutor_user_mate=0,
+            warn_cp=200, investigate_cp=300, log_path=log, session_id="fz-9-w", move_id=17, assigned_nag=4,
+        )
+        with patch.object(chess.engine.SimpleEngine, "popen_uci") as create:
+            create.return_value.__enter__.return_value = _mock_engine([infos_w, sel_w])
+            res_w = SeriousBlunders.run_deep_validation(req_w)
+        assert res_w.stop_message is not None, res_w
+        assert res_w.decision == "tactical_blunder"
+        assert res_w.audit["final_decision"] == "stop"
+        assert res_w.audit["player_color"] == "white"
+        assert res_w.audit["played"]["first_reply_fork"]["move"] == "b5"
+    print("[PASS] 9...Nxc5 fork consistency across alternative PVs and White/Black symmetry")
+
+
+def test_fork_non_decisive_compensated_recovered_and_20_a6_warning():
+    best_eq = {
+        "cp": 0, "mate": None, "material": 0, "settled_material": 0,
+        "durable_loss": 0, "settled_durable_loss": 0, "checks": 0,
+        "reply_capture": None, "first_reply_fork": None, "opponent_piece_captures": [],
+    }
+    fork_meta = {"move": "b4", "square": "b4", "targets": ["queen@a5", "knight@c5"], "is_check": False}
+
+    # 1. Fork that is not decisive / not exploited (must not stop on cp loss alone)
+    played_unexploited = {
+        "cp": -250, "mate": None, "material": 0, "settled_material": 0,
+        "durable_loss": 0, "settled_durable_loss": 0, "checks": 0,
+        "reply_capture": None, "first_reply_fork": fork_meta,
+        "fork_consequence": {
+            "exploited": False, "captured_target": None,
+            "post_fork_material": 0, "fork_material_loss": 0,
+        },
+        "opponent_piece_captures": [],
+    }
+    ok_unexp, _ = SeriousBlunders.incremental_tactical_loss(best_eq, played_unexploited, 400, 300)
+    assert ok_unexp is False
+
+    # 2. Tactical fork with adequate compensation (material lost, but eval stays > -200 cp)
+    played_comp_fork = {
+        "cp": -120, "mate": None, "material": -3, "settled_material": -3,
+        "durable_loss": 3, "settled_durable_loss": 3, "checks": 0,
+        "reply_capture": None, "first_reply_fork": fork_meta,
+        "fork_consequence": {
+            "exploited": True,
+            "captured_target": {"move": "bxc5", "square": "c5", "piece": "knight", "by_opponent": True},
+            "post_fork_material": -3, "fork_material_loss": 3,
+        },
+        "opponent_piece_captures": [{"move": "bxc5", "square": "c5", "piece": "knight", "by_opponent": True}],
+    }
+    ok_comp, _ = SeriousBlunders.incremental_tactical_loss(best_eq, played_comp_fork, 380, 300)
+    assert ok_comp is False
+
+    # 3. Temporary material loss recovered through exchanges (settled post-fork loss == 0)
+    played_recovered = {
+        "cp": -240, "mate": None, "material": 0, "settled_material": 0,
+        "durable_loss": 0, "settled_durable_loss": 0, "checks": 0,
+        "reply_capture": None, "first_reply_fork": fork_meta,
+        "fork_consequence": {
+            "exploited": True,
+            "captured_target": {"move": "bxc5", "square": "c5", "piece": "knight", "by_opponent": True},
+            "post_fork_material": 0, "fork_material_loss": 0,
+        },
+        "opponent_piece_captures": [{"move": "bxc5", "square": "c5", "piece": "knight", "by_opponent": True}],
+    }
+    ok_rec, _ = SeriousBlunders.incremental_tactical_loss(best_eq, played_recovered, 400, 300)
+    assert ok_rec is False
+
+    # 4. 20...a6 warning and continuation (loss 251 cp, best +4 / played -247, no decisive tactical refutation)
+    best_a6 = {
+        "cp": 4, "mate": None, "material": 0, "settled_material": 0,
+        "durable_loss": 0, "settled_durable_loss": 0, "checks": 0,
+        "reply_capture": None, "first_reply_fork": None, "opponent_piece_captures": [],
+    }
+    played_a6 = {
+        "cp": -247, "mate": None, "material": 0, "settled_material": 0,
+        "durable_loss": 0, "settled_durable_loss": 0, "checks": 0,
+        "reply_capture": None, "first_reply_fork": None, "opponent_piece_captures": [],
+    }
+    assert SeriousBlunders.classification(251, -247, 0, False, 200, 300) == "warning"
+    ok_a6, _ = SeriousBlunders.incremental_tactical_loss(best_a6, played_a6, 251, 300)
+    assert ok_a6 is False
+    print("[PASS] non-decisive fork, compensated fork, recovered exchange, and 20...a6 warning")
+
+
 def test_annotation_and_nag_preservation_across_async():
     """Verify move.analysis and original NAGs are preserved independently of serious-blunder stop/continue."""
     from PySide6 import QtWidgets
@@ -355,6 +534,8 @@ if __name__ == "__main__":
     test_fabian_zkr_preliminary_and_deep_regressions()
     test_tutor_underestimation_and_white_black_symmetry()
     test_delayed_material_loss_compensated_sac_winning_position_and_mate()
+    test_fabian_zkr_9_nxc5_fork_consistency()
+    test_fork_non_decisive_compensated_recovered_and_20_a6_warning()
     test_annotation_and_nag_preservation_across_async()
     if "--real" in sys.argv:
         test_real_stockfish_17_be6()
