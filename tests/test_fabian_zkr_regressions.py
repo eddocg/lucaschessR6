@@ -351,6 +351,47 @@ def test_fabian_zkr_9_nxc5_fork_consistency():
     print("[PASS] 9...Nxc5 fork consistency across alternative PVs and White/Black symmetry")
 
 
+def test_philipp_nab8_incomplete_pv_and_shared_fork():
+    board = chess.Board("r3k2r/p2n1pbp/np1p2p1/1PpN4/3P1P2/4B3/PP2N1PP/R4RK1 b kq - 0 15")
+    best = _make_info(board, ["Nb4", "Nc7+", "Kd8", "Nxa8", "Kc8", "Kf2"], cp=-137)
+    played = _make_info(board, ["Nab8", "Nc7+", "Kd8", "Nxa8", "Kc8", "Kf2"], cp=-509)
+    short_played = _make_info(board, ["Nab8"], cp=-509)
+    illegal_played = dict(short_played, pv=[*short_played["pv"], chess.Move.from_uci("a8a7")])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        request = SeriousBlunders.ValidationRequest(
+            fen=board.fen(), played_uci="a6b8", player_is_white=False,
+            tutor_best_uci="a6b4", tutor_best_cp=-113, tutor_best_mate=0,
+            tutor_user_cp=-620, tutor_user_mate=0, warn_cp=200, investigate_cp=300,
+            log_path=Path(tmp) / "audit.jsonl", session_id="philipp", move_id=29, assigned_nag=4,
+        )
+        for original, issue in ((short_played, "truncated_pv"), (illegal_played, "illegal_pv_move")):
+            engine = _mock_engine([[best, original], played])
+            with patch.object(chess.engine.SimpleEngine, "popen_uci") as create:
+                create.return_value.__enter__.return_value = engine
+                result = SeriousBlunders.run_deep_validation(request)
+            assert engine.analyse.call_count == 2
+            assert engine.analyse.call_args.kwargs["root_moves"] == [chess.Move.from_uci("a6b8")]
+            assert result.audit["pv_evidence"]["played"]["original_issue"] == issue
+            assert result.audit["pv_evidence"]["played"]["replacement_length"] == 6
+            assert result.audit["pv_evidence_complete"] is True
+            assert result.audit["best"]["first_reply_fork"] == result.audit["played"]["first_reply_fork"]
+            assert result.audit["tactical_consequence"]["settled_incremental_gap"] == 0
+            assert result.audit["final_decision"] == "warning" and result.stop_message is None
+
+        short_best = _make_info(board, ["Nb4"], cp=-137)
+        engine = _mock_engine([[short_best, short_played], played, dict(best, pv=[])])
+        with patch.object(chess.engine.SimpleEngine, "popen_uci") as create:
+            create.return_value.__enter__.return_value = engine
+            result = SeriousBlunders.run_deep_validation(request)
+        assert [call.kwargs["root_moves"][0].uci() for call in engine.analyse.call_args_list[1:]] == ["a6b8", "a6b4"]
+        assert result.audit["pv_evidence"]["best"]["final_issue"] == "empty_pv"
+        assert result.audit["pv_evidence_complete"] is False
+        assert result.audit["final_decision"] == result.status == "inconclusive"
+        assert result.stop_message is None and "No se pudo confirmar" in result.notice
+        assert "settled_material" not in result.audit["best"]
+
+
 def test_fork_non_decisive_compensated_recovered_and_20_a6_warning():
     best_eq = {
         "cp": 0, "mate": None, "material": 0, "settled_material": 0,
@@ -535,6 +576,7 @@ if __name__ == "__main__":
     test_tutor_underestimation_and_white_black_symmetry()
     test_delayed_material_loss_compensated_sac_winning_position_and_mate()
     test_fabian_zkr_9_nxc5_fork_consistency()
+    test_philipp_nab8_incomplete_pv_and_shared_fork()
     test_fork_non_decisive_compensated_recovered_and_20_a6_warning()
     test_annotation_and_nag_preservation_across_async()
     if "--real" in sys.argv:
