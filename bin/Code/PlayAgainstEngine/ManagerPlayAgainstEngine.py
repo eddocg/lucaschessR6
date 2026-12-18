@@ -52,6 +52,7 @@ from Code.Base.Constantes import (
     WHITE,
 )
 from Code.Books import Books, WBooks
+from Code.PlayAgainstEngine.OpponentHandoffTrace import OpponentHandoffTrace
 from Code.Engines import EngineManagerPlay, EngineResponse, Engines, SelectEngines
 from Code.ManagerBase import Manager
 from Code.Openings import Opening, OpeningLines
@@ -168,6 +169,7 @@ class ManagerPlayAgainstEngine(Manager.Manager):
         self.play_next_move()
 
     def base_inicio(self, dic_var: dict[str, Any]):
+        self._handoff_session = None
         self._init_vars(dic_var)
         self._init_time(dic_var)
         self._init_rival(dic_var)
@@ -1034,7 +1036,22 @@ class ManagerPlayAgainstEngine(Manager.Manager):
             self.book_player_active = True
         self.siBookAjustarFuerza = self.nAjustarFuerza != ADJUST_BETTER
 
+    def _trace_next_move(self, trace):
+        self._opponent_handoff_trace = trace
+        trace.record("qt.timer.fired")
+        trace.record("play_next_move.enter")
+        try:
+            self.play_next_move()
+        except Exception as exc:
+            trace.record("play_next_move.exception", exception_type=type(exc).__name__)
+            raise
+        finally:
+            trace.record("play_next_move.exit")
+            self._opponent_handoff_trace = None
+            trace.close()
+
     def play_next_move(self):
+        trace = getattr(self, "_opponent_handoff_trace", None)
         if self.state == ST_ENDGAME:
             self.crash_adjourn_end()
             return
@@ -1058,7 +1075,11 @@ class ManagerPlayAgainstEngine(Manager.Manager):
         si_rival = is_white == self.is_engine_side_white
 
         if len(self.game) > 1:
+            if trace:
+                trace.record("crash_save.begin")
             self.crash_adjourn()
+            if trace:
+                trace.record("crash_save.end")
 
         if self.timed:
             self.dic_times_prev_move[len(self.game)] = (self.tc_white.save(), self.tc_black.save())
@@ -1699,11 +1720,25 @@ class ManagerPlayAgainstEngine(Manager.Manager):
                 nag, color = mrm_active.set_nag_color(rm)
                 move.add_nag(nag)
 
+        trace = OpponentHandoffTrace.start(self, move)
+        if trace:
+            trace.record("board.update.begin")
         self.move_the_pieces(move.list_piece_moves, False)
+        if trace:
+            trace.record("board.update.end")
+            trace.record("commit.begin")
         self.add_move(move)
+        if trace:
+            trace.record("commit.end")
+            trace.record("move_sound.begin")
         self.beep_extended(True)
+        if trace:
+            trace.record("move_sound.end")
 
         if self.game_over_message_pww:
+            if trace:
+                trace.record("handoff.game_over")
+                trace.close()
             self.game_over_message_pww = '<span style="font-size:14pts">%s<br>%s<br><br><b>%s</b>' % (
                 _("GAME OVER"),
                 self.game_over_message_pww,
@@ -1713,8 +1748,15 @@ class ManagerPlayAgainstEngine(Manager.Manager):
             self.rendirse(with_question=False)
             return True
 
+        if trace:
+            trace.record("toolbar.enable.begin")
         self.enable_toolbar()
-        QtCore.QTimer.singleShot(0, self.play_next_move)
+        if trace:
+            trace.record("toolbar.enable.end")
+            QtCore.QTimer.singleShot(0, partial(self._trace_next_move, trace))
+            trace.record("qt.timer.scheduled")
+        else:
+            QtCore.QTimer.singleShot(0, self.play_next_move)
         return True
 
     def _start_serious_validation(
@@ -1961,11 +2003,31 @@ class ManagerPlayAgainstEngine(Manager.Manager):
                 seconds_white = seconds_black = 600
             self.manager_rival.humanize(self.humanize, self.game, seconds_white, seconds_black, seconds_move)
 
+        trace = getattr(self, "_opponent_handoff_trace", None)
+        trace_options = {"handoff_trace": trace} if trace else {}
+        if trace:
+            trace.record("opponent.dispatch")
         rm_rival: EngineResponse.EngineResponse = self.manager_rival.play(
-            game=self.game, dispatcher=self.dispatch_rival
+            game=self.game, dispatcher=self.dispatch_rival, **trace_options
         )
+        if trace:
+            trace.record("opponent.result" if rm_rival is not None else "opponent.missing_result")
         if rm_rival is not None:
-            QtCore.QTimer.singleShot(0, lambda: self.rival_has_moved(rm_rival))
+            if trace:
+                trace.record("opponent.reply.scheduled")
+                QtCore.QTimer.singleShot(0, partial(self._trace_rival_reply, trace, rm_rival))
+            else:
+                QtCore.QTimer.singleShot(0, lambda: self.rival_has_moved(rm_rival))
+
+    def _trace_rival_reply(self, trace, rm_rival):
+        trace.record("opponent.reply.enter")
+        try:
+            self.rival_has_moved(rm_rival)
+        except Exception as exc:
+            trace.record("opponent.reply.exception", exception_type=type(exc).__name__)
+            raise
+        finally:
+            trace.record("opponent.reply.exit")
 
     def dispatch_rival(self, rm: EngineResponse.EngineResponse):
         if self.thoughtOp > -1 or self.nArrows > 0:

@@ -102,7 +102,8 @@ class EngineManagerPlay(EngineManager.EngineManager):
     def play_fen(self, fen: str, dispatcher: Callable | None = None) -> EngineResponse.EngineResponse | None:
         return self.play(fen=fen, dispatcher=dispatcher)
 
-    def play(self, game: Game.Game | None = None, fen: str | None = None, dispatcher: Callable | None = None):
+    def play(self, game: Game.Game | None = None, fen: str | None = None,
+             dispatcher: Callable | None = None, *, handoff_trace=None):
         rm = self.check_previous(game, fen, dispatcher)
         if rm:
             return rm
@@ -167,6 +168,9 @@ class EngineManagerPlay(EngineManager.EngineManager):
 
         loop = QtCore.QEventLoop()
         timer = None
+        traced_engine = self.engine_run if handoff_trace else None
+        if traced_engine is not None:
+            traced_engine._opponent_handoff_trace = handoff_trace
         try:
             self.engine_run.bestmove_found.connect(check_state)
             self.engine_run.engine_terminated.connect(check_engine_terminated)
@@ -187,6 +191,8 @@ class EngineManagerPlay(EngineManager.EngineManager):
         except AttributeError:
             pass
         finally:
+            if traced_engine is not None:
+                traced_engine._opponent_handoff_trace = None
             self.active_loop = None
             try:
                 if self.engine_run is not None:

@@ -524,6 +524,9 @@ class EngineRun(QtCore.QObject):
                                         self._log_exception("depth_changed emit failed")
 
                         if line.startswith("bestmove"):
+                            trace = getattr(self, "_opponent_handoff_trace", None)
+                            if trace:
+                                trace.record("engine.bestmove")
                             self.state = EngineState.OK
                             if self.mode_timer_poll:
                                 # APAGAMOS POLLING
@@ -552,6 +555,9 @@ class EngineRun(QtCore.QObject):
     # --- terminated handler ---
     @QtCore.Slot(int, QtCore.QProcess.ExitStatus)
     def _engine_terminated(self, exit_code: int, exit_status: QtCore.QProcess.ExitStatus):
+        trace = getattr(self, "_opponent_handoff_trace", None)
+        if trace:
+            trace.record("engine.terminated", exit_code=exit_code)
         try:
             self.state = EngineState.OFF
             if self.mode_timer_poll:
@@ -690,6 +696,9 @@ class EngineRun(QtCore.QObject):
 
     @QtCore.Slot()
     def _on_timeout_timerstop(self):
+        trace = getattr(self, "_opponent_handoff_trace", None)
+        if trace:
+            trace.record("engine.stop_timer.expired")
         self.stop()
 
     def stop_and_wait(self, timeout_ms: int = 3000) -> bool:
@@ -856,6 +865,9 @@ class EngineRun(QtCore.QObject):
                 self._start_polling()
 
             xorder = f"go {args}"
+            trace = getattr(self, "_opponent_handoff_trace", None)
+            if trace:
+                trace.record("engine.go")
 
             if self.control_ponder:
                 self.control_ponder.send_command(xorder)
