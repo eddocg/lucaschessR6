@@ -1,4 +1,3 @@
-import FasterCode
 from PySide6 import QtCore, QtWidgets
 
 import Code
@@ -6,6 +5,7 @@ from Code.Analysis import Analysis
 from Code.Analysis.AnalysisShow import AnalysisIndexes
 from Code.Analysis.AnalysisShow import GridSummary
 from Code.Analysis.AnalysisShow import Histogram
+from Code.Base import Move
 from Code.Base.Constantes import ENDGAME, MIDDLEGAME, OPENING
 from Code.Board import Board
 from Code.Nags import Nags
@@ -366,7 +366,7 @@ class WAnalisisGraph(LCDialog.LCDialog):
 
         return None
 
-    def _grid_dato_moves_best(self, obj_column, column, move):
+    def _grid_dato_moves_best(self, obj_column, column: str, move: Move.Move):
         if self.with_figurines:
             delegado = obj_column.edicion
             delegado.set_side_of_figurines(move.is_white())
@@ -383,14 +383,19 @@ class WAnalisisGraph(LCDialog.LCDialog):
             fenm2 = move.position.fenm2()
             nagc = move.nag_color[1]
             color = Nags.nag_color(nagc)
+            st_nags = set(move.li_nags)
         else:
             pbefore = move.position_before.copia()
             pbefore.play(from_sq, to_sq, promotion)
             fenm2 = pbefore.fenm2()
+            st_nags = set()
         is_book = OpeningsStd.ap.is_book_fenm2(fenm2)
         book = "O" if is_book else None
 
-        return move.position_before.pgn(from_sq, to_sq, promotion), color, txt, book, None
+        pgn = move.position_before.pgn(from_sq, to_sq, promotion)
+
+        # pgn = move.pgn_figurines() if Code.configuration.x_pgn_withfigurines else move.pgn_translated()
+        return pgn, color, txt, book, st_nags
 
     @staticmethod
     def _grid_dato_dif(move):

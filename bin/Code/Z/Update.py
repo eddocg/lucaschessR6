@@ -12,16 +12,16 @@ from Code.QT import QTMessages, QTProgressBars, SelectFiles
 
 platform = "r6_win" if Util.is_windows() else "r6_linux"
 
-WEBUPDATES = f"https://lucaschess.pythonanywhere.com/static/updater/updates_{platform}.txt"
-WEBUPDATES_EBOARD_VERSION = f"https://lucaschess.pythonanywhere.com/static/updater/version_eboards_{platform}.txt"
-WEBUPDATES_EBOARD_ZIP = f"https://lucaschess.pythonanywhere.com/static/updater/eboards_{platform}.zip"
+WEBUPDATES = f"https://raw.githubusercontent.com/lukasmonk/LucasChess-Updates/refs/heads/main/updates_{platform}.txt"
+WEBUPDATES_EBOARD_VERSION = f"https://raw.githubusercontent.com/lukasmonk/LucasChess-Updates/refs/heads/main/version_eboards_{platform}.txt"
+WEBUPDATES_EBOARD_ZIP = f"https://github.com/lukasmonk/LucasChess-Updates/releases/download/eboards/eboards_{platform}.zip"
 
 
 def _download_with_progress(
-    url: str,
-    destination: Path,
-    progress_bar: QTProgressBars.ProgressBarSimple,
-    expected_size: int | None = None,
+        url: str,
+        destination: Path,
+        progress_bar: QTProgressBars.ProgressBarSimple,
+        expected_size: int | None = None,
 ) -> bool:
     try:
         with urllib.request.urlopen(url) as response:
@@ -52,7 +52,7 @@ def update_file(titulo: str, urlfichero: str, tam: int) -> bool:
     shutil.rmtree(folder_actual, ignore_errors=True)
     Util.create_folder(folder_actual)
 
-    progreso = QTProgressBars.ProgressBarSimple(None, titulo, _("Updating..."), 100).mostrar()
+    progreso = QTProgressBars.ProgressBarSimple(None, titulo, _("Updating..."), 100, width=640).mostrar()
 
     local_file = folder_actual / urlfichero.split("/")[-1]
 
@@ -139,6 +139,7 @@ def update(main_window):
                 li = act.split(b" ")
                 if len(li) == 4 and li[3].isdigit():
                     base, version, urlfichero, tam = li
+                    tam = tam.replace(b".", b"")
                     if base == base_version:
                         if current_version < version:
                             if not update_file(_X(_("version %1"), version.decode()), urlfichero.decode(), int(tam)):
@@ -147,7 +148,7 @@ def update(main_window):
                                 )
                             else:
                                 done_update = True
-                            if urlfichero.endswith("act_cut.zip"):
+                            if urlfichero.endswith(b"act_cut.zip"):
                                 break
 
         f.close()

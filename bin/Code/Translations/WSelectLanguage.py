@@ -4,7 +4,7 @@ from PySide6 import QtWidgets
 
 import Code
 from Code.Base.Constantes import ExitProgram
-from Code.QT import Colocacion, Controles, Iconos, LCDialog, QTDialogs, QTUtils, ScreenUtils
+from Code.QT import Colocacion, Controles, Iconos, LCDialog, QTDialogs, QTUtils
 
 
 class WSelectLanguage(LCDialog.LCDialog):
@@ -121,8 +121,6 @@ QGroupBox::title {
         layout = Colocacion.V()
         layout.setSpacing(10)
         layout.setContentsMargins(15, 15, 15, 15)
-
-        font_avisos = Controles.FontType(point_size_delta=-1)
 
         # Standard Labels Group
         self.labels_group = QtWidgets.QGroupBox(_("Standard Labels"))
@@ -267,8 +265,7 @@ QGroupBox::title {
         desc_text = f"<h2>{_('Translation Help Mode')}</h2>Enable this mode if you want to help improve translations:"
         self.desc_label.set_text(desc_text)
         self.chb_use_local.setText(_("Use locally translated content for everyday operations"))
-
-        ScreenUtils.shrink(self)
+        self.show()
 
     def accept_selection(self):
         configuration = Code.configuration
@@ -305,30 +302,16 @@ def menu_select_language(owner):
             if k == lng:
                 name_default = name
                 lng_default = lng
+                break
 
     menu = QTDialogs.LCMenuRondo(owner)
-    menu.set_font_type(Code.font_mono, puntos=10, peso=700)
+    menu.set_font_type(Code.font_mono, puntos=12, peso=700)
     icon = Iconos.AceptarPeque() if lng_current == lng_default else None
     menu.opcion(lng_default, name_default, icon)
     menu.separador()
 
     for k, name, porc, author, others in li:
         option = name
-        tam = len(name)
-        if k == "zh":  # chinese ocupa el doble
-            tam = tam * 2 - 1
-        if porc == 100:
-            tam += 1
-        spaces = " " * (15 - tam)
-        if k == "ar":
-            option = chr(0x202D) + option
-            spaces += " "
-
-        if k != "en":
-            if not author:
-                author = "      "
-            option = f"{option}{spaces}({porc}%) {author}"
-
         if k == lng_current:
             menu.opcion(k, option, Iconos.AceptarPeque())
         else:
