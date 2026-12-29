@@ -1,5 +1,80 @@
 # Testing & Validation
 
+## R6.3.3 release validation and accepted limitations
+
+Windows manual gameplay validation and the repository regression suites passed.
+The original external Stockfish 19 tactical script **failed its exact classification
+assertion on both final runs**. The release accepts the following limitations.
+
+- On the first run, `8...Bg4` produced the expected warning (228 cp loss).
+  `11...Nxe4` stopped play for `material` instead of the expected `tactical_swing`.
+  Black's resulting score was −1.93, seven centipawns above the −2.00 cutoff.
+- On the repeat, the recovered `8...Bg4` line was still truncated. The result was
+  `inconclusive` instead of `warning`, and the script exited before `11...Nxe4`.
+  Insufficient principal-variation evidence permits continuation without a
+  confirmed stop. Keep recording exact classification failures separately from
+  the gameplay decision.
+- The previously reported intermittent opponent handoff stall remains unconfirmed.
+  For a diagnostic session, set `$env:LUCASCHESS_TRACE_OPPONENT_HANDOFF = "1"`
+  before launch. Inspect `opponent-handoff.jsonl` in the active disposable profile
+  for Qt heartbeats, engine events and reply dispatch. Tracing is off by default.
+- The two-game test can emit upstream Qt disconnect warnings for `bestmove_found`
+  and `engine_terminated` during analysis cleanup. The test completed successfully
+  and ordinary Tutor intervention worked in the second game.
+
+## Policy regression v2 for R6.3.3
+
+Run from the repository root with the project's Python environment. The versioned
+suite uses python-chess and the standard library. It needs no external files,
+engine executable, GUI, or user profile. Audit files live in a temporary directory.
+
+Windows PowerShell
+
+```powershell
+.\.venv\Scripts\python.exe -B tests\test_policy_v2.py -v
+```
+
+macOS
+
+```bash
+.venv/bin/python -B tests/test_policy_v2.py -v
+```
+
+### Provenance and compatibility
+
+The original is `LucasChessCustom-Handoff/tests/test_policy.py` (SHA-256
+`e016b3f452b76b38257127b1e4dacdae3addd18d0748b85ea87ba48a7341ac2c`).
+The recovered script matched the original ZIP entry byte for byte. Its mock
+returns only two one-ply lines. Since commit `072b9d2`, validation checks PV
+legality and requires three plies, or six for a first-reply fork, unless the
+game ends sooner. The old mock runs out of responses on the third search.
+The unchanged original remains a historical baseline for revisions such as
+`17f1e2b`. Record its result separately from the current compatibility suite.
+
+`test_historical_policy` retains the original White start and Black after 1.e4,
+the first two legal moves, mover-relative scores, 200/300 cp thresholds and
+stop assertions. It also exercises the color mirror of each position. The
+new continuations are synthetic legal test lines. The mate line ends in actual
+checkmate on the opponent's fourth move. Scores are controlled mock inputs.
+
+| Tutor mates (best, played) | Confirmation evidence | Required outcome |
+|---|---|---|
+| 0, −3 | +420 cp versus mate against the mover in four | Stop for avoidable mate |
+| 0, −3 | +420 versus +400 cp | Continue after engine disagreement |
+| −5, −3 | Mate already present in both Tutor scores | Continue without starting the engine |
+| 0, 0 | +420 versus +400 cp | Continue despite the preliminary 420 cp loss |
+
+For each historical search the final call must still be restricted to the
+played move. Additional cases check a 250 cp confirmed warning without a
+retry, successful recovery of both truncated lines in played-then-best order,
+and inconclusive outcomes when either line remains insufficient. The tests
+assert exact search counts, restricted roots, and audit status so an engine
+error cannot masquerade as a successful non-stop decision.
+
+The external tactical script and its original fixtures remain separate checks.
+Keep both fast and real-engine runs. Record any exact classification mismatch
+even when the stop decision agrees with the fixture.
+
 ## Automated Test Commands
 
 ### macOS (Development Machine)
@@ -7,8 +82,10 @@
 ```bash
 HANDOFF="<path-to-LucasChessCustom-Handoff>"
 
-# Fast unit/policy tests (mocked UCI, ~1s)
-LUCAS_CHESS_ROOT="$PWD" .venv/bin/python "$HANDOFF/tests/test_policy.py"
+# Current policy and original tactical fixtures
+.venv/bin/python -B tests/test_policy_v2.py -v
+# Historical comparison only (expected to fail with PV recovery)
+# LUCAS_CHESS_ROOT="$PWD" .venv/bin/python "$HANDOFF/tests/test_policy.py"
 LUCAS_CHESS_ROOT="$PWD" .venv/bin/python "$HANDOFF/tests/test_tactical_swing.py"
 
 # Async Qt worker, lifecycle, concurrency, audit schema, and 8...Bg4 / 11...Nxe4 / 16...Bxe5 tests (~2s)
@@ -29,16 +106,21 @@ LUCAS_CHESS_ROOT="$PWD" STOCKFISH19="/opt/homebrew/bin/stockfish" \
 $env:LUCAS_CHESS_ROOT = (Get-Location).Path
 $handoff = "<path-to-LucasChessCustom-Handoff>"
 
-# Fast unit/policy, async Qt, and Fabian vs Zkr tests
-python "$handoff\tests\test_policy.py"
-python "$handoff\tests\test_tactical_swing.py"
-python tests\test_serious_blunders_async.py
-python tests\test_fabian_zkr_regressions.py
+$py = ".\.venv\Scripts\python.exe"
+& $py -B tests\test_policy_v2.py -v
+# Historical comparison only (expected to fail with PV recovery)
+# & $py -B "$handoff\tests\test_policy.py"
+& $py -B "$handoff\tests\test_tactical_swing.py"
+& $py -B tests\test_serious_controls.py -v
+& $py -B tests\test_tutor_intervention.py -v
+& $py -B tests\test_mode_switch.py -v
+& $py -B tests\test_serious_blunders_async.py
+& $py -B tests\test_fabian_zkr_regressions.py
 
 # Real Stockfish 19 regression tests (~3 minutes total)
 $env:STOCKFISH19 = "$PWD\bin\OS\win32\Engines\stockfish\stockfish-windows-x86-64-universal.exe"
-python "$handoff\tests\test_tactical_swing.py" --real
-python tests\test_fabian_zkr_regressions.py --real --engine "$env:STOCKFISH19"
+& $py -B "$handoff\tests\test_tactical_swing.py" --real
+& $py -B tests\test_fabian_zkr_regressions.py --real --engine "$env:STOCKFISH19"
 ```
 
 ## Validation Status: macOS vs. Windows

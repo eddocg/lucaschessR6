@@ -21,7 +21,9 @@ When both `WITH_LIMIT_PWW` and `SERIOUS_ONLY` are enabled, `ManagerPlayAgainstEn
 
 ```text
 Player move (FEN, UCI) on Qt main thread
-  -> Fast Tutor MultiPV result (best_rm, user_rm)
+  -> Fast MultiPV analysis runs independently of the Tutor UI and opening-book exemption.
+     If the result is missing or empty, analyze the move on a game copy.
+     If analysis fails, restore the human turn without committing the move.
   -> Preliminary filter (SeriousBlunders.preliminary_check, < 1 ms on main thread):
        - Computes lightweight tactical indicators when 50 cp <= loss < SERIOUS_CHECK and played != best
        - Normal / continue moves -> log lightweight JSONL diagnostic record, commit move immediately
@@ -48,7 +50,7 @@ All custom code is isolated under `bin/Code/PlayAgainstEngine/`:
 |---|---|
 | `WPlayAgainstEngine.py` | Adds the **Stop only on confirmed serious blunders** checkbox and `Aviso cp` / `Validar cp` spinboxes inside the existing `gb_pww` group box. Persists `SERIOUS_ONLY`, `SERIOUS_WARN`, and `SERIOUS_CHECK` in `save_dic()` / `restore_dic()`, clamping `SERIOUS_CHECK >= SERIOUS_WARN + 1`. |
 | `ManagerPlayAgainstEngine.py` | Loads `self.serious_only` and `self.serious_thresholds`. Skips mandatory opening/book/line restrictions when `serious_only` is active. Snapshots immutable `ValidationRequest`s, enforces per-game validation-in-progress guards and session/move identity checks, prevents conflicting actions while validating, cancels in-flight workers on game reset/close/resign/adjourn, and commits each move at most once on the main thread. Keeps the original `elif` branch intact. |
-| `SeriousBlunders.py` | Pure-Python (`python-chess`) decision engine. Provides `ValidationRequest`, `ValidationResult`, `preliminary_check()`, `run_deep_validation()`, `terminate_engine()`, and backward-compatible `assess()`. Preserves exact Stockfish 19 parameters, thresholds, classification, and pedagogical messages while adding extended JSONL audit metadata (`validation_id`, `started_at`, `completed_at`, `elapsed_seconds`, `search_count`, `search_durations`, `status`, `reason`, `error`). |
+| `SeriousBlunders.py` | Pure-Python (`python-chess`) decision engine. Provides `ValidationRequest`, `ValidationResult`, `preliminary_check()`, `run_deep_validation()`, `terminate_engine()`, and backward-compatible `assess()`. Preserves exact Stockfish 19 parameters, thresholds, classification, and pedagogical messages while computing settled (non-mid-exchange) material balances, fork-exploitation consequences (`fork_consequence`), and extended JSONL audit metadata (`validation_id`, `started_at`, `completed_at`, `elapsed_seconds`, `search_count`, `search_durations`, `status`, `reason`, `error`, `tactical_consequence`). |
 | `SeriousBlundersAsync.py` | Qt integration module providing `SeriousBlunderWorker(QThread)` and `SeriousBlunderProgressDialog(QDialog)` with indeterminate progress bar, live analysis stage text, elapsed timer, and thread-safe cancellation. |
 
 ## Known Design Constraints & Technical Debt

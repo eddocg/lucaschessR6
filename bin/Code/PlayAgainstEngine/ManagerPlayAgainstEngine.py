@@ -52,6 +52,7 @@ from Code.Base.Constantes import (
     WHITE,
 )
 from Code.Books import Books, WBooks
+from Code.PlayAgainstEngine.OpponentHandoffTrace import OpponentHandoffTrace
 from Code.Engines import EngineManagerPlay, EngineResponse, Engines, SelectEngines
 from Code.ManagerBase import Manager
 from Code.Openings import Opening, OpeningLines
@@ -129,6 +130,7 @@ class ManagerPlayAgainstEngine(Manager.Manager):
     is_human_side_white: bool
     opening_line: dict[str, Any] | None = None
     play_while_win: bool | None = None
+    serious_only: bool = False
     limit_pww: int = 90
     dic_reject: dict[str, int]
     cache_analysis: dict[str, Any] = {}
@@ -167,6 +169,7 @@ class ManagerPlayAgainstEngine(Manager.Manager):
         self.play_next_move()
 
     def base_inicio(self, dic_var: dict[str, Any]):
+        self._handoff_session = None
         self._init_vars(dic_var)
         self._init_time(dic_var)
         self._init_rival(dic_var)
@@ -235,7 +238,7 @@ class ManagerPlayAgainstEngine(Manager.Manager):
             self.show_hints()
         else:
             self.remove_hints(remove_back=False)
-        if self.play_while_win:
+        if self.play_while_win and not self.serious_only:
             self.is_tutor_enabled = True
         self.put_pieces_bottom(self.is_human_side_white)
 
@@ -758,6 +761,8 @@ class ManagerPlayAgainstEngine(Manager.Manager):
             self.tc_black.restore(dic["time_black"])
 
         self.is_tutor_enabled = dic["is_tutor_enabled"]
+        if self.serious_only:
+            self.set_activate_tutor(self.is_tutor_enabled)
         self.hints = dic["hints"]
         self.summary = dic["summary"]
         self.goto_end()
@@ -996,7 +1001,10 @@ class ManagerPlayAgainstEngine(Manager.Manager):
 
     def takeback(self):
         if len(self.game) and self.in_end_of_line():
-            if self.is_tutor_analysing:
+            if self.serious_only:
+                self._cancel_serious_validation("takeback")
+                self.analyze_terminate()
+            elif self.is_tutor_analysing:
                 self.is_tutor_analysing = False
                 self.manager_tutor.stop()
             if self.hints:
@@ -1004,6 +1012,10 @@ class ManagerPlayAgainstEngine(Manager.Manager):
                 self.tutor_con_flechas = self.nArrowsTt > 0 and self.hints > 0
             self.show_hints()
             self.game.remove_last_move(self.is_human_side_white)
+            if self.serious_only:
+                self._serious_committed_move_ids = {
+                    move_id for move_id in self._serious_committed_move_ids if move_id < len(self.game)
+                }
             if not self.fen:
                 self.game.assign_opening()
             self.goto_end()
@@ -1030,7 +1042,22 @@ class ManagerPlayAgainstEngine(Manager.Manager):
             self.book_player_active = True
         self.siBookAjustarFuerza = self.nAjustarFuerza != ADJUST_BETTER
 
+    def _trace_next_move(self, trace):
+        self._opponent_handoff_trace = trace
+        trace.record("qt.timer.fired")
+        trace.record("play_next_move.enter")
+        try:
+            self.play_next_move()
+        except Exception as exc:
+            trace.record("play_next_move.exception", exception_type=type(exc).__name__)
+            raise
+        finally:
+            trace.record("play_next_move.exit")
+            self._opponent_handoff_trace = None
+            trace.close()
+
     def play_next_move(self):
+        trace = getattr(self, "_opponent_handoff_trace", None)
         if self.state == ST_ENDGAME:
             self.crash_adjourn_end()
             return
@@ -1054,7 +1081,11 @@ class ManagerPlayAgainstEngine(Manager.Manager):
         si_rival = is_white == self.is_engine_side_white
 
         if len(self.game) > 1:
+            if trace:
+                trace.record("crash_save.begin")
             self.crash_adjourn()
+            if trace:
+                trace.record("crash_save.end")
 
         if self.timed:
             self.dic_times_prev_move[len(self.game)] = (self.tc_white.save(), self.tc_black.save())
@@ -1095,14 +1126,17 @@ class ManagerPlayAgainstEngine(Manager.Manager):
 
         return False
 
+    def _uses_tutor_analysis(self) -> bool:
+        return self.serious_only or self.is_tutor_enabled
+
     def analyze_begin(self):
         self.mrm_tutor = None
         self.is_analyzed_by_tutor = False
         self.is_tutor_analysing = False
-        if not self.is_tutor_enabled:
+        if not self._uses_tutor_analysis():
             return
 
-        if self.is_mandatory_move():
+        if not self.serious_only and self.is_mandatory_move():
             return
 
         if self.game.last_position.fenm2() in self.cache_analysis:
@@ -1116,7 +1150,9 @@ class ManagerPlayAgainstEngine(Manager.Manager):
 
         if not self.is_finished():
             self.is_tutor_analysing = True
-            self.manager_tutor.analyze_tutor(self.game, self.analyze_bestmove_found, self.analyze_changedepth)
+            started = self.manager_tutor.analyze_tutor(self.game, self.analyze_bestmove_found, self.analyze_changedepth)
+            if self.serious_only and not started:
+                self.is_tutor_analysing = False
 
     def analyze_bestmove_found(self, _bestmove):
         if self.is_tutor_analysing:
@@ -1132,7 +1168,7 @@ class ManagerPlayAgainstEngine(Manager.Manager):
     def analyze_changedepth(self, mrm: EngineResponse.MultiEngineResponse):
         if self.is_tutor_analysing:
             self.mrm_tutor = mrm
-            if self.hints > 0:
+            if self.hints > 0 and (not self.serious_only or self.is_tutor_enabled):
                 rm = mrm.best_rm_ordered()
                 if rm:
                     if self.nArrowsTt:
@@ -1352,6 +1388,11 @@ class ManagerPlayAgainstEngine(Manager.Manager):
                 self.game, self.game.last_position, self.premove[0], self.premove[1], promotion
             )
             if ok:
+                if self.serious_only:
+                    self.premove = None
+                    self.player_has_moved_a1h8 = None
+                    self.game_over_message_pww = None
+                    self.analyze_begin()
                 self.player_has_moved_dispatcher(from_sq, to_sq, promotion)
                 return
             self.premove = None
@@ -1375,7 +1416,7 @@ class ManagerPlayAgainstEngine(Manager.Manager):
         if self.rival_is_thinking:
             return self.check_premove(from_sq, to_sq)
 
-        move = self.check_human_move(from_sq, to_sq, promotion, not self.is_tutor_enabled)
+        move = self.check_human_move(from_sq, to_sq, promotion, not self._uses_tutor_analysis())
         if not move:
             return False
 
@@ -1505,19 +1546,29 @@ class ManagerPlayAgainstEngine(Manager.Manager):
         self.analyze_end()  # tiene que acabar siempre
         if (
             not is_mate
-            and self.is_tutor_enabled
+            and self._uses_tutor_analysis()
             and not self.game_over_message_pww
-            and self.mrm_tutor is not None
+            and (self.serious_only or self.mrm_tutor is not None)
         ):
-            if not self.tutor_book.si_esta(fen_base, a1h8):
-                rm_user, n = self.mrm_tutor.search_rm(a1h8)
+            if self.serious_only or not self.tutor_book.si_esta(fen_base, a1h8):
+                missing_analysis = self.serious_only and not (self.mrm_tutor and self.mrm_tutor.li_rm)
+                rm_user = None if missing_analysis else self.mrm_tutor.search_rm(a1h8)[0]
                 if not rm_user:
                     # self.main_window.pensando_tutor(True)
                     self.state = ST_TUTOR_THINKING
-                    self.is_tutor_analysing = True
+                    self.is_tutor_analysing = not self.serious_only
                     self.is_analyzing = True
                     # self.pon_toolbar(ToolbarState.TUTOR_THINKING)
-                    self.mrm_tutor = self.manager_tutor.analyze_tutor_move(self.game, a1h8)
+                    if missing_analysis:
+                        game_with_move = self.game.copia()
+                        game_with_move.add_a1h8(a1h8)
+                        self.mrm_tutor, pos = self.manager_tutor.analyze_move(game_with_move, len(self.game), None)
+                        if pos < 0:
+                            self.mrm_tutor = None
+                    elif self.serious_only:
+                        self.mrm_tutor = self.manager_tutor.analyze_tutor_move(self.game, a1h8, self.mrm_tutor)
+                    else:
+                        self.mrm_tutor = self.manager_tutor.analyze_tutor_move(self.game, a1h8)
                     self.state = ST_PLAYING
                     self.pon_toolbar(ToolbarState.HUMAN_PLAYING)
                     if self.mrm_tutor is None:
@@ -1526,6 +1577,8 @@ class ManagerPlayAgainstEngine(Manager.Manager):
                         self.tc_player.restart()
                         self.enable_toolbar()
                         self.main_window.pensando_tutor(False)
+                        if self.serious_only:
+                            self.set_label2(_("Automatic evaluation is unavailable. Try the move again."))
                         self.continue_human()
                         return False
                     rm_user, n = self.mrm_tutor.search_rm(a1h8)
@@ -1545,7 +1598,7 @@ class ManagerPlayAgainstEngine(Manager.Manager):
                         from Code.PlayAgainstEngine import SeriousBlunders
 
                         best_rm = self.mrm_tutor.best_rm_ordered()
-                        assigned_nag, _ = self.mrm_tutor.set_nag_color(rm_user)
+                        assigned_nag, _nag_color = self.mrm_tutor.set_nag_color(rm_user)
                         log = Path(self.configuration.paths.folder_userdata()) / "serious-blunders.jsonl"
                         tutor_mistake_fallback = bool(Tutor.launch_tutor(self.mrm_tutor, rm_user, tp=MISTAKE))
                         request = SeriousBlunders.ValidationRequest(
@@ -1686,11 +1739,25 @@ class ManagerPlayAgainstEngine(Manager.Manager):
                 nag, color = mrm_active.set_nag_color(rm)
                 move.add_nag(nag)
 
+        trace = OpponentHandoffTrace.start(self, move)
+        if trace:
+            trace.record("board.update.begin")
         self.move_the_pieces(move.list_piece_moves, False)
+        if trace:
+            trace.record("board.update.end")
+            trace.record("commit.begin")
         self.add_move(move)
+        if trace:
+            trace.record("commit.end")
+            trace.record("move_sound.begin")
         self.beep_extended(True)
+        if trace:
+            trace.record("move_sound.end")
 
         if self.game_over_message_pww:
+            if trace:
+                trace.record("handoff.game_over")
+                trace.close()
             self.game_over_message_pww = '<span style="font-size:14pts">%s<br>%s<br><br><b>%s</b>' % (
                 _("GAME OVER"),
                 self.game_over_message_pww,
@@ -1700,8 +1767,15 @@ class ManagerPlayAgainstEngine(Manager.Manager):
             self.rendirse(with_question=False)
             return True
 
+        if trace:
+            trace.record("toolbar.enable.begin")
         self.enable_toolbar()
-        QtCore.QTimer.singleShot(0, self.play_next_move)
+        if trace:
+            trace.record("toolbar.enable.end")
+            QtCore.QTimer.singleShot(0, partial(self._trace_next_move, trace))
+            trace.record("qt.timer.scheduled")
+        else:
+            QtCore.QTimer.singleShot(0, self.play_next_move)
         return True
 
     def _start_serious_validation(
@@ -1755,6 +1829,14 @@ class ManagerPlayAgainstEngine(Manager.Manager):
             worker.request_cancel("user_cancelled")
 
     def _on_serious_validation_finished(self, result):
+        is_stale = (
+            result.session_id != getattr(self, "_serious_session_id", None)
+            or result.validation_id != getattr(self, "_serious_active_validation_id", None)
+            or self.state == ST_ENDGAME
+        )
+        if is_stale:
+            return
+
         dialog = getattr(self, "_serious_progress_dialog", None)
         self._serious_progress_dialog = None
         if dialog is not None:
@@ -1764,14 +1846,6 @@ class ManagerPlayAgainstEngine(Manager.Manager):
         if worker is not None and worker.request.validation_id == result.validation_id:
             self._serious_worker = None
             self._retire_serious_worker(worker)
-
-        is_stale = (
-            result.session_id != getattr(self, "_serious_session_id", None)
-            or result.validation_id != getattr(self, "_serious_active_validation_id", None)
-            or self.state == ST_ENDGAME
-        )
-        if is_stale:
-            return
 
         self._serious_validation_in_progress = False
         self._serious_active_validation_id = None
@@ -1948,11 +2022,31 @@ class ManagerPlayAgainstEngine(Manager.Manager):
                 seconds_white = seconds_black = 600
             self.manager_rival.humanize(self.humanize, self.game, seconds_white, seconds_black, seconds_move)
 
+        trace = getattr(self, "_opponent_handoff_trace", None)
+        trace_options = {"handoff_trace": trace} if trace else {}
+        if trace:
+            trace.record("opponent.dispatch")
         rm_rival: EngineResponse.EngineResponse = self.manager_rival.play(
-            game=self.game, dispatcher=self.dispatch_rival
+            game=self.game, dispatcher=self.dispatch_rival, **trace_options
         )
+        if trace:
+            trace.record("opponent.result" if rm_rival is not None else "opponent.missing_result")
         if rm_rival is not None:
-            QtCore.QTimer.singleShot(0, lambda: self.rival_has_moved(rm_rival))
+            if trace:
+                trace.record("opponent.reply.scheduled")
+                QtCore.QTimer.singleShot(0, partial(self._trace_rival_reply, trace, rm_rival))
+            else:
+                QtCore.QTimer.singleShot(0, lambda: self.rival_has_moved(rm_rival))
+
+    def _trace_rival_reply(self, trace, rm_rival):
+        trace.record("opponent.reply.enter")
+        try:
+            self.rival_has_moved(rm_rival)
+        except Exception as exc:
+            trace.record("opponent.reply.exception", exception_type=type(exc).__name__)
+            raise
+        finally:
+            trace.record("opponent.reply.exit")
 
     def dispatch_rival(self, rm: EngineResponse.EngineResponse):
         if self.thoughtOp > -1 or self.nArrows > 0:
@@ -2260,6 +2354,10 @@ class ManagerPlayAgainstEngine(Manager.Manager):
         previous = self.is_tutor_enabled
         self.is_tutor_enabled = not previous
         self.set_activate_tutor(self.is_tutor_enabled)
+        if self.serious_only:
+            if self.state == ST_PLAYING and self.human_is_playing and self.player_has_moved_a1h8 is None:
+                self.pon_toolbar(ToolbarState.HUMAN_PLAYING)
+            return
         if previous:
             self.analyze_end()
         elif self.human_is_playing:

@@ -106,6 +106,11 @@ def tactical_swing(best, played, loss):
     )
 
 
+def _same_first_reply_fork(best, played):
+    fork = played.get("first_reply_fork")
+    return fork is not None and fork == best.get("first_reply_fork")
+
+
 def incremental_tactical_loss(best, played, cp_loss, investigate):
     """Identify new, preventable multi-ply tactical losses even from inferior positions.
 
@@ -119,11 +124,28 @@ def incremental_tactical_loss(best, played, cp_loss, investigate):
     if cp_loss < max(investigate, 350):
         return False, None
 
-    incremental_material_gap = best["material"] - played["material"]
-    durable_material_gap = min(played["durable_loss"], incremental_material_gap)
+    best_material = best.get("settled_material", best["material"])
+    played_material = played.get("settled_material", played["material"])
+    played_durable = played.get("settled_durable_loss", played["durable_loss"])
 
-    if played.get("first_reply_fork") is not None and durable_material_gap >= 2:
-        return True, "fork_refutation"
+    incremental_material_gap = best_material - played_material
+    durable_material_gap = min(played_durable, incremental_material_gap)
+
+    if played.get("first_reply_fork") is not None:
+        if durable_material_gap >= 2:
+            return True, "fork_refutation"
+        fork_consequence = played.get("fork_consequence")
+        best_fork = best.get("fork_consequence")
+        fork_baseline = best_material
+        if _same_first_reply_fork(best, played) and best_fork and best_fork["exploited"]:
+            fork_baseline = min(fork_baseline, best_fork["post_fork_material"])
+        if (
+            fork_consequence is not None
+            and fork_consequence.get("exploited")
+            and fork_consequence.get("fork_material_loss", 0) >= 2
+            and (fork_baseline - fork_consequence["post_fork_material"]) >= 2
+        ):
+            return True, "fork_refutation"
 
     if len(played.get("opponent_piece_captures", [])) > 0 and durable_material_gap >= 2 and cp_loss >= 400:
         return True, "delayed_material_loss"
@@ -344,13 +366,61 @@ def detect_tactical_indicators(
     return indicators
 
 
+def _pv_root(board, info):
+    pv = (info or {}).get("pv") or []
+    if isinstance(pv, (list, tuple)) and pv and isinstance(pv[0], chess.Move) and pv[0] in board.legal_moves:
+        return pv[0]
+    return None
+
+
+def _pv_issue(board, info, expected_root):
+    pv = (info or {}).get("pv") or []
+    if not pv:
+        return "empty_pv"
+    if not isinstance(pv, (list, tuple)):
+        return "invalid_pv"
+    if expected_root is None or pv[0] != expected_root:
+        return "invalid_pv_root"
+    position = board.copy(stack=False)
+    minimum_plies = 3  # Root move, opponent reply, and the player's response.
+    for index, move in enumerate(pv):
+        if not isinstance(move, chess.Move) or move not in position.legal_moves:
+            return "illegal_pv_move"
+        position.push(move)
+        if index == 1 and _fork_targets_after_reply(position, move, not board.turn, board.turn):
+            minimum_plies = 6  # The fork accounting inspects exploitation through ply six.
+    if len(pv) < minimum_plies and not position.is_game_over():
+        return "truncated_pv"
+    return None
+
+
+def _candidate_outcome(board, info):
+    root = _pv_root(board, info)
+    issue = _pv_issue(board, info, root)
+    if issue is None:
+        return outcome(board, info)
+    score = (info or {}).get("score")
+    score = score.pov(board.turn) if score is not None else None
+    return dict(
+        move=board.san(root) if root is not None else None,
+        cp=score.score() if score is not None else None,
+        mate=score.mate() if score is not None else None,
+        pv_issue=issue,
+    )
+
+
 def outcome(board, info):
     side = board.turn
     opp = not side
     score = info["score"].pov(side)
-    line = info["pv"][:12]
+    full_pv = info["pv"]
+    line = full_pv[:12]
     position = board.copy()
     balances = []
+    ext_balances = []
+    ext_captures = []
+    ext_opp_piece_captures = {}
+    ext_mover_checks = set()
     reply_capture = None
     first_reply_check = False
     first_reply_fork = None
@@ -361,7 +431,8 @@ def outcome(board, info):
         move_san = position.san(move)
         is_opp_turn = position.turn != side
         is_check = position.gives_check(move)
-        if position.is_capture(move):
+        is_cap = position.is_capture(move)
+        if is_cap:
             captured = position.piece_type_at(move.to_square) or chess.PAWN
             capture = dict(move=move_san, square=chess.square_name(move.to_square),
                            piece=chess.piece_name(captured), by_opponent=is_opp_turn)
@@ -370,10 +441,13 @@ def outcome(board, info):
                 reply_capture = capture
             if is_opp_turn and captured in MAJOR_AND_MINOR:
                 opponent_piece_captures.append(capture)
+                ext_opp_piece_captures[index] = capture
         if is_opp_turn and is_check:
             checks += 1
             if index == 1:
                 first_reply_check = True
+        elif not is_opp_turn and is_check:
+            ext_mover_checks.add(index)
         position.push(move)
         if index == 1 and is_opp_turn:
             targets = _fork_targets_after_reply(position, move, opp, side)
@@ -384,14 +458,106 @@ def outcome(board, info):
                     targets=targets,
                     is_check=is_check,
                 )
-        balances.append(material(position, side))
-    durable_loss = material(board, side) - max(balances[-3:])
+        bal = material(position, side)
+        balances.append(bal)
+        ext_balances.append(bal)
+        ext_captures.append(is_cap)
 
-    return dict(cp=score.score(), mate=score.mate(), material=material(position, side), durable_loss=durable_loss,
+    base_material = material(board, side)
+    raw_end_material = balances[-1]
+    durable_loss = base_material - max(balances[-3:])
+
+    # Follow immediate trailing captures past the 12-ply display slice so an
+    # exchange straddling ply 12 does not distort settled material accounting.
+    ext_limit = min(len(full_pv), 16)
+    while len(ext_balances) < ext_limit and position.is_capture(full_pv[len(ext_balances)]):
+        move = full_pv[len(ext_balances)]
+        position.push(move)
+        ext_balances.append(material(position, side))
+        ext_captures.append(True)
+
+    n_ext = len(ext_balances)
+    recap_pending = False
+    if ext_captures[-1]:
+        last_to = full_pv[n_ext - 1].to_square
+        recap_pending = any(position.is_capture(m) and m.to_square == last_to for m in position.legal_moves)
+
+    settled_indices = [
+        i for i in range(n_ext)
+        if not ((i + 1 < n_ext and ext_captures[i + 1]) or (i == n_ext - 1 and recap_pending))
+    ]
+    settled_balances = [ext_balances[i] for i in settled_indices]
+
+    pre_tactic_baseline = (
+        ext_balances[0] if (n_ext >= 2 and ext_captures[0] and not ext_captures[1]) else base_material
+    )
+    if settled_balances:
+        settled_material = settled_balances[-1]
+        settled_tail_max = max(settled_balances[-3:])
+    else:
+        settled_material = raw_end_material
+        settled_tail_max = max(balances[-3:])
+    settled_durable_loss = pre_tactic_baseline - settled_tail_max
+
+    fork_consequence = None
+    if first_reply_fork is not None:
+        target_squares = {
+            t.split("@", 1)[1] for t in first_reply_fork["targets"] if "@" in t
+        }
+        exploit_idx = None
+        captured_target = None
+        for idx in (3, 5):
+            cap = ext_opp_piece_captures.get(idx)
+            if cap is None:
+                continue
+            if idx == 3 or cap["square"] in target_squares or 2 in ext_mover_checks:
+                exploit_idx = idx
+                captured_target = cap
+                break
+        if exploit_idx is not None:
+            post_settled = [ext_balances[i] for i in settled_indices if i >= exploit_idx]
+            post_fork_material = max(post_settled[:3]) if post_settled else ext_balances[exploit_idx]
+            fork_consequence = dict(
+                exploited=True,
+                captured_target=captured_target,
+                post_fork_material=post_fork_material,
+                fork_material_loss=pre_tactic_baseline - post_fork_material,
+            )
+        else:
+            fork_consequence = dict(
+                exploited=False,
+                captured_target=None,
+                post_fork_material=settled_material,
+                fork_material_loss=pre_tactic_baseline - settled_material,
+            )
+
+    return dict(cp=score.score(), mate=score.mate(), material=raw_end_material, durable_loss=durable_loss,
+                settled_material=settled_material, settled_durable_loss=settled_durable_loss,
+                fork_consequence=fork_consequence,
                 checks=checks, captures=captures, reply_capture=reply_capture,
                 first_reply_check=first_reply_check, first_reply_fork=first_reply_fork,
                 opponent_piece_captures=opponent_piece_captures,
                 move=board.san(line[0]), line=board.variation_san(line), depth=info["depth"])
+
+
+EQUAL_POSITION_CP = 50
+
+
+def format_white_eval(v, mover_is_white):
+    """Format a mover-perspective outcome using the Lucas Chess convention (positive favors White)."""
+    sign = 1 if mover_is_white else -1
+    if v["mate"] is not None:
+        mate = v["mate"] * sign
+        side = "blancas" if mate > 0 else "negras"
+        return f"M{mate:+} (mate para las {side} en {abs(mate)})"
+    cp = v["cp"] * sign
+    if abs(cp) < EQUAL_POSITION_CP:
+        label = "aproximadamente igualada"
+    elif cp > 0:
+        label = "ventaja de las blancas"
+    else:
+        label = "ventaja de las negras"
+    return f"{cp / 100:+.2f} ({label})"
 
 
 def _default_engine_path():
@@ -743,6 +909,35 @@ def run_deep_validation(
         timed_out.set()
         terminate_engine(active_engine[0])
 
+    def resolve_pv(engine, limit, info, root, role, missing_reason="empty_pv"):
+        issue = _pv_issue(board, info, root) if info is not None else missing_reason
+        original_pv = (info or {}).get("pv")
+        evidence = dict(
+            original_length=len(original_pv) if isinstance(original_pv, (list, tuple)) else 0,
+            original_issue=issue,
+            additional_search_reason=None,
+            replacement_length=None,
+            final_issue=issue,
+            complete=issue is None,
+        )
+        audit["pv_evidence"][role] = evidence
+        if issue is None or root is None or is_cancelled():
+            return info
+        evidence["additional_search_reason"] = issue
+        update = f"Evaluating {role} move {board.san(root)} specifically ({int(request.seconds_per_search)}s)..."
+        emit_stage(update)
+        replacement = run_timed_search(lambda: engine.analyse(board, limit, root_moves=[root]))
+        if timed_out.is_set():
+            raise TimeoutError(f"Search timed out after {search_timeout:.1f}s")
+        replacement_pv = (replacement or {}).get("pv")
+        final_issue = _pv_issue(board, replacement, root)
+        evidence.update(
+            replacement_length=len(replacement_pv) if isinstance(replacement_pv, (list, tuple)) else 0,
+            final_issue=final_issue,
+            complete=final_issue is None,
+        )
+        return replacement
+
     try:
         if is_cancelled():
             status = "cancelled"
@@ -787,35 +982,53 @@ def run_deep_validation(
                             classification_source = "cancelled_fallback"
                             message = "Validación cancelada. Puedes continuar."
                         else:
-                            selected = next((i for i in infos if i["pv"][0].uci() == request.played_uci), None)
-                            if selected is None:
-                                emit_stage(
-                                    f"Evaluating played move {san} specifically "
-                                    f"({int(request.seconds_per_search)}s)..."
-                                )
-                                selected = run_timed_search(
-                                    lambda: engine.analyse(board, limit, root_moves=[played_move])
-                                )
-                                if timed_out.is_set():
-                                    raise TimeoutError(f"Search timed out after {search_timeout:.1f}s")
+                            best_info = infos[0] if infos else None
+                            best_root = _pv_root(board, best_info)
+                            selected = next((info for info in infos if _pv_root(board, info) == played_move), None)
+                            audit["pv_evidence"] = {}
+                            audit["pv_evidence_complete"] = False
+                            selected = resolve_pv(engine, limit, selected, played_move, "played", "outside_multipv")
+                            if best_root == played_move:
+                                best_info = selected
+                                audit["pv_evidence"]["best"] = dict(audit["pv_evidence"]["played"], reused_played=True)
+                            else:
+                                best_info = resolve_pv(engine, limit, best_info, best_root, "best")
+                            audit["pv_evidence_complete"] = all(item["complete"] for item in audit["pv_evidence"].values())
+                            audit.update(
+                                engine="Stockfish 19",
+                                threads=request.threads,
+                                hash_mib=request.hash_mib,
+                                multipv=request.multipv,
+                                seconds_per_search=request.seconds_per_search,
+                            )
 
                             if is_cancelled():
                                 status = "cancelled"
                                 reason = get_cancel_reason()
                                 classification_source = "cancelled_fallback"
                                 message = "Validación cancelada. Puedes continuar."
+                            elif not audit["pv_evidence_complete"]:
+                                status = decision = "inconclusive"
+                                reason = "insufficient_pv"
+                                classification_source = "incomplete_stockfish_evidence"
+                                a = _candidate_outcome(board, best_info)
+                                b = _candidate_outcome(board, selected)
+                                audit.update(best=a, played=b)
+                                message = f"{san}. "
+                                for label, result in (("Mejor alternativa", a), ("Jugada realizada", b)):
+                                    if result["move"] and (result["cp"] is not None or result["mate"] is not None):
+                                        message += f'{label}: {result["move"]}, {format_white_eval(result, board.turn)}. '
+                                message += (
+                                    "No se pudo confirmar un error grave: "
+                                    "la variante de Stockfish no es suficiente. Puedes continuar."
+                                )
                             else:
                                 emit_stage("Finalizing validation...")
-                                a, b = outcome(board, infos[0]), outcome(board, selected)
+                                a, b = outcome(board, best_info), outcome(board, selected)
                                 audit.update(
-                                    engine="Stockfish 19",
-                                    threads=request.threads,
-                                    hash_mib=request.hash_mib,
-                                    multipv=request.multipv,
-                                    seconds_per_search=request.seconds_per_search,
                                     best=a,
                                     played=b,
-                                    candidates=[outcome(board, i) for i in infos],
+                                    candidates=[_candidate_outcome(board, info) for info in infos],
                                 )
                                 forced = (
                                     b["mate"] is not None
@@ -823,10 +1036,17 @@ def run_deep_validation(
                                     and (a["mate"] is None or a["mate"] > 0)
                                 )
                                 cp_loss = None if a["cp"] is None or b["cp"] is None else max(0, a["cp"] - b["cp"])
+                                material_gap = min(b["durable_loss"], a["material"] - b["material"])
+                                shared_fork = _same_first_reply_fork(a, b)
+                                if shared_fork:
+                                    material_gap = min(
+                                        material_gap, b["settled_durable_loss"],
+                                        a["settled_material"] - b["settled_material"],
+                                    )
                                 decision = classification(
                                     cp_loss or 0,
                                     b["cp"] or 0,
-                                    min(b["durable_loss"], a["material"] - b["material"]),
+                                    material_gap,
                                     forced,
                                     request.warn_cp,
                                     request.investigate_cp,
@@ -840,23 +1060,34 @@ def run_deep_validation(
                                     and b["checks"] >= 2
                                 ):
                                     decision = "attack"
-                                if tactical_swing(a, b, cp_loss):
+                                if tactical_swing(a, b, cp_loss) and (not shared_fork or material_gap >= 2):
                                     decision = "tactical_swing"
                                 tactical_subreason = None
                                 if decision == "warning":
                                     is_inc_blunder, tactical_subreason = incremental_tactical_loss(
                                         a, b, cp_loss, request.investigate_cp
                                     )
+                                    best_settled = a.get("settled_material", a["material"])
+                                    played_settled = b.get("settled_material", b["material"])
+                                    played_settled_durable = b.get("settled_durable_loss", b["durable_loss"])
+                                    audit["tactical_consequence"] = dict(
+                                        best_settled_material=best_settled,
+                                        played_settled_material=played_settled,
+                                        settled_durable_loss=played_settled_durable,
+                                        settled_incremental_gap=best_settled - played_settled,
+                                        settled_durable_gap=min(played_settled_durable, best_settled - played_settled),
+                                        fork_consequence=b.get("fork_consequence"),
+                                    )
                                     if is_inc_blunder:
                                         decision = "tactical_blunder"
                                         audit["tactical_subreason"] = tactical_subreason
 
-                                def fmt(v):
-                                    return f'M{v["mate"]:+}' if v["mate"] is not None else f'{v["cp"]/100:+.2f}'
-
+                                mover_is_white = board.turn == chess.WHITE
                                 message = (
-                                    f'{san}. Mejor alternativa: {a["move"]}. Desde tu perspectiva: '
-                                    f'{fmt(a)} → {fmt(b)}. Pérdida: '
+                                    f'{san}. Evaluación (positiva favorece a blancas, negativa a negras). '
+                                    f'Mejor alternativa: {a["move"]}, {format_white_eval(a, mover_is_white)}. '
+                                    f'Jugada realizada: {b["move"]}, {format_white_eval(b, mover_is_white)}. '
+                                    f'Tu pérdida: '
                                     f'{str(cp_loss)+" cp" if cp_loss is not None else "mate, sin equivalencia en cp"}. '
                                     f'Continuación: {b["line"]}. '
                                 )
@@ -946,7 +1177,7 @@ def run_deep_validation(
     )
     if status != "completed":
         final_decision = "inconclusive"
-        classification_reason = status
+        classification_reason = reason if status == "inconclusive" else status
     elif is_stop:
         final_decision = "stop"
         classification_reason = decision

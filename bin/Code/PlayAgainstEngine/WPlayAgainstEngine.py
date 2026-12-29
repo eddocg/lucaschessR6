@@ -303,7 +303,7 @@ class WPlayAgainstEngine(LCDialog.LCDialog):
 
         ly = Colocacion.V().otro(ly_t1).espacio(16).otro(ly_t3).relleno()
 
-        self.gb_tutor = self._new_groupbox(_("Activate the tutor's help"), ly, self.gb_tutor_pressed)
+        self.gb_tutor = self._new_groupbox(_("Activate the tutor's help"), ly, checkable=True)
 
         lb = Controles.LB(
             self,
@@ -321,9 +321,11 @@ class WPlayAgainstEngine(LCDialog.LCDialog):
         self.check_cp = Controles.SB(self, 300, 2, 10000)
         custom = Colocacion.H().control(self.serious).control(Controles.LB(self,"Aviso cp")).control(self.warn_cp).control(Controles.LB(self,"Validar cp")).control(self.check_cp)
         ly = Colocacion.V().otro(ly).otro(custom)
-        self.gb_pww = Controles.GB(self, _("Play as long as you make no mistakes"), ly)
-        self.gb_pww.to_connect(self.gb_pww_pressed)
-        self.configuration.set_property(self.gb_pww, "1")
+        self.gb_pww = self._new_groupbox(_("Play as long as you make no mistakes"), ly, checkable=True)
+        self.gb_tutor.toggled.connect(self.gb_tutor_pressed)
+        self.gb_pww.toggled.connect(self.gb_pww_pressed)
+        self.serious.toggled.connect(self._sync_serious_controls)
+        self._sync_serious_controls()
 
         lb = Controles.LB(self, f"{_('Show')}:").set_font(font)
         self.cbThoughtOp = Controles.CB(self, li_thinks, -1).set_font(font)
@@ -755,6 +757,31 @@ class WPlayAgainstEngine(LCDialog.LCDialog):
     def gb_pww_pressed(self):
         if self.gb_pww.isChecked():
             self.gb_tutor.setChecked(False)
+        self._sync_serious_controls()
+
+    def _sync_serious_controls(self):
+        enabled = self.gb_pww.isChecked()
+        if not enabled and self.serious.isChecked():
+            with QtCore.QSignalBlocker(self.serious):
+                self.serious.setChecked(False)
+        self.serious.setEnabled(enabled)
+        active = enabled and self.serious.isChecked()
+        self.warn_cp.setEnabled(active)
+        self.check_cp.setEnabled(active)
+
+    def _save_pww(self, dic):
+        dic["WITH_LIMIT_PWW"] = self.gb_pww.isChecked()
+        dic["SERIOUS_ONLY"] = dic["WITH_LIMIT_PWW"] and self.serious.isChecked()
+        dic["SERIOUS_WARN"] = self.warn_cp.value()
+        dic["SERIOUS_CHECK"] = max(self.warn_cp.value() + 1, self.check_cp.value())
+        dic["LIMIT_PWW"] = self.ed_limit_pww.text_to_integer()
+
+    def _restore_pww(self, dic):
+        self.gb_pww.setChecked(not self.gb_tutor.isChecked() and dic.get("WITH_LIMIT_PWW", False))
+        self.serious.setChecked(self.gb_pww.isChecked() and dic.get("SERIOUS_ONLY", False))
+        self.warn_cp.setValue(dic.get("SERIOUS_WARN", 200))
+        self.check_cp.setValue(dic.get("SERIOUS_CHECK", 300))
+        self.ed_limit_pww.set_integer(dic.get("LIMIT_PWW", 90))
 
     def conf_engines(self):
         w = WConfEngines.WConfEngines(self)
@@ -1511,11 +1538,7 @@ class WPlayAgainstEngine(LCDialog.LCDialog):
         dic["SUMMARY"] = self.chbSummary.isChecked()
         dic["TAKEBACK"] = self.chbTakeback.isChecked()
 
-        dic["WITH_LIMIT_PWW"] = self.gb_pww.isChecked()
-        dic["SERIOUS_ONLY"] = self.serious.isChecked()
-        dic["SERIOUS_WARN"] = self.warn_cp.value()
-        dic["SERIOUS_CHECK"] = max(self.warn_cp.value()+1,self.check_cp.value())
-        dic["LIMIT_PWW"] = self.ed_limit_pww.text_to_integer()
+        self._save_pww(dic)
 
         # Tiempo
         # --------------------------------------------------------------------------
@@ -1609,14 +1632,7 @@ class WPlayAgainstEngine(LCDialog.LCDialog):
         self.cbAyudas.set_value(hints)
         self.sbArrows.set_value(dic.get("ARROWS", 0))
         self.sbBoxHeight.set_value(dic.get("BOXHEIGHT", 64))
-        if self.gb_tutor.isChecked():
-            self.gb_pww.setChecked(False)
-        else:
-            self.gb_pww.setChecked(dic.get("WITH_LIMIT_PWW", False))
-        self.serious.setChecked(dic.get("SERIOUS_ONLY", False))
-        self.warn_cp.setValue(dic.get("SERIOUS_WARN",200))
-        self.check_cp.setValue(dic.get("SERIOUS_CHECK",300))
-        self.ed_limit_pww.set_integer(dic.get("LIMIT_PWW", 90))
+        self._restore_pww(dic)
         self.cbThoughtOp.set_value(dic.get("THOUGHTOP", -1))
         self.cbThoughtTt.set_value(dic.get("THOUGHTTT", -1))
         self.sbArrowsTt.set_value(dic.get("ARROWSTT", 0))

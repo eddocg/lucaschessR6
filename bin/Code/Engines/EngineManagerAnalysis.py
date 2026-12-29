@@ -201,8 +201,12 @@ class EngineManagerAnalysis(EngineManager.EngineManager):
         if self.cache_analysis is not None:
             self.cache_analysis[position.fenm2()] = mrm
 
-    def analyze_tutor_move(self, game: Game.Game, a1h8: str):
-        mrm = self.engine_run.mrm
+    def analyze_tutor_move(
+        self, game: Game.Game, a1h8: str, position_mrm: EngineResponse.MultiEngineResponse | None = None
+    ):
+        if position_mrm is not None and not self.check_engine():
+            return None
+        mrm = self.engine_run.mrm if position_mrm is None else position_mrm.clone()
         tmp_play_params = self.run_engine_params.clone()
         tmp_play_params.fixed_depth = mrm.depth - 1 if mrm.depth > 1 else 1
 
@@ -223,14 +227,16 @@ class EngineManagerAnalysis(EngineManager.EngineManager):
             mrm_new = self.engine_run.mrm
 
         finally:
+            self.enabled_emit_bestmove_found = emit_bestmove_found
+            self.enabled_emit_depth_changed = emit_depth_changed
             if self.engine_run:
                 self.engine_run.set_multipv(self.multipv)
-            else:
+            elif position_mrm is None:
                 return None
 
-        self.enabled_emit_bestmove_found = emit_bestmove_found
-        self.enabled_emit_depth_changed = emit_depth_changed
-        if self.is_disabled or self._is_canceled or mrm_new is None:
+        if self.engine_run is None or self.is_disabled or self._is_canceled or mrm_new is None:
+            return None
+        if position_mrm is not None and not mrm_new.li_rm:
             return None
 
         mrm_new.ordena()
